@@ -33,10 +33,10 @@
    logging, access control, incident response, and data retention deserve the
    same treatment as this one.
 
-6. **Right-size the roles requested.** Only ask for the SP-API roles the Wix
-   feeder actually uses. Restricted roles that grant PII trigger the strictest
-   review and the heaviest obligations; requesting one we do not need converts
-   an easy approval into a hard one.
+6. **Request no Restricted roles.** The feeder handles no PII, so there is no
+   reason to tick a Restricted role — doing so would move us into the strictest
+   review tier for data we never touch. Say plainly in the profile that we
+   neither request nor process Personally Identifiable Information.
 
 7. **Submit the new case.** Reference the prior case number for continuity and
    state plainly what changed — Amazon reviewers respond well to a short cover
@@ -55,11 +55,10 @@
 ## Expectations
 
 - Review typically takes a couple of weeks; there is no expedite path.
-- A second decline on the same question means a control is genuinely absent —
-  reread the "not on a major cloud provider" table in the response draft, since
-  the usual culprit is a hosting model that cannot support a real IDS/IPS.
-- If a control is impossible in our current hosting, moving the workload is a
-  legitimate and often quicker fix than arguing the point.
+- A second decline on the same question means a control is genuinely absent.
+  On Azure the usual culprit is an IDS/IPS that is deployed but left in
+  alert-only mode, or an Azure Firewall running Standard tier while the answer
+  claims Premium IDPS. Check the tier and the mode before anything else.
 
 ## Reference material
 

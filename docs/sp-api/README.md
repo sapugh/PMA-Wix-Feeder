@@ -21,6 +21,22 @@ case at <https://sellercentral.amazon.com/developer/register>.
 | [`implementation-checklist.md`](implementation-checklist.md) | The controls themselves — what to actually stand up before we attest to anything. |
 | [`resubmission-runbook.md`](resubmission-runbook.md) | Step-by-step for opening the new case and what to review before hitting submit. |
 
+## Our situation
+
+The integration targets **Azure** with **Azure Database for PostgreSQL**, and
+handles **no buyer PII** — catalog, pricing, inventory, and aggregate sales
+data only. That is the most favourable starting point available:
+
+- Every one of the four controls maps to a named Azure service, so the answer
+  can be specific rather than hand-wavy.
+- No PII means **no Restricted SP-API roles**, which keeps us out of the
+  strictest review tier and out of the 30-day PII deletion obligations.
+- The feeder is outbound-only — nothing on the internet calls it — so the
+  firewall story is unusually clean: every inbound rule is a deny.
+
+The one real decision is which IDS/IPS we run, because that is almost certainly
+what failed. Costs and trade-offs are laid out in the response draft.
+
 ## Read this before you touch the form
 
 The Developer Profile is a **compliance attestation**, not a marketing

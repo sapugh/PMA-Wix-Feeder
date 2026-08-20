@@ -1,170 +1,179 @@
 # Implementation checklist — the controls themselves
 
-The answer is downstream of the controls. This is the list of things that need
-to be true before we attest to them. It is written for a small team running a
-single integration, not for an enterprise security program, and it favours the
-cheapest defensible option at each step.
+Scoped to our actual plan: **Azure, Azure Database for PostgreSQL, no buyer
+PII.** The answer is downstream of these controls; nothing in the draft is
+submittable until the matching box here is genuinely ticked.
 
-Work top to bottom. Step 0 is the one that saves the most effort.
-
----
-
-## Step 0 — Shrink the scope (do this first)
-
-Every system that touches Amazon data is a system we must defend, describe, and
-maintain. Cutting the list is cheaper than securing it.
-
-- [ ] **The feeder runs unattended in one place.** Not on a laptop, not on
-      someone's desktop under a scheduled task. One host, one environment.
-- [ ] **The SP-API refresh token and LWA client secret live only in a managed
-      secrets store** (AWS Secrets Manager / SSM Parameter Store, GCP Secret
-      Manager, Azure Key Vault). Not in `.env` files on laptops, not in the
-      repo, not in a password manager note that gets copied into a shell.
-- [ ] **No production credentials on workstations.** Operators reach production
-      through a browser console with SSO + MFA, or through short-lived
-      federated credentials — not long-lived access keys in `~/.aws`.
-- [ ] **Amazon data is not downloaded to laptops.** No CSV exports of order or
-      customer data to a desktop. If a human needs to see data, they see it in
-      a view that runs in the environment.
-- [ ] **Store the minimum.** If the feeder can transform and forward without
-      persisting Amazon Information — or can persist only non-PII aggregates —
-      the data-at-rest obligations shrink dramatically. Personally
-      Identifiable Information (buyer names, addresses, phone, email) carries
-      the heaviest DPP obligations; if we do not need it, do not request the
-      role that grants it, and do not store it.
-- [ ] **Do not request Restricted roles we do not need.** Restricted (PII)
-      roles trigger the strictest review. Ask only for what the Wix feeder
-      actually uses.
-
-Every box ticked here is a paragraph we do not have to write and a control we
-do not have to buy.
+Work top to bottom. Step 0 pays for itself before anything is purchased.
 
 ---
+
+## Step 0 — Shrink the scope
+
+- [ ] **The feeder runs unattended in Azure.** Not on a laptop, not on a
+      desktop under Task Scheduler.
+- [ ] **Managed identity, not stored secrets.** The feeder authenticates to Key
+      Vault and to PostgreSQL with an Azure managed identity. Use Entra ID
+      authentication on the Flexible Server so there is no database password to
+      leak. This is the single highest-value control on the list: it removes
+      the credential a laptop could hold.
+- [ ] **SP-API refresh token and LWA client secret live only in Azure Key
+      Vault**, with RBAC authorization, purge protection, and public network
+      access disabled behind a private endpoint. Not in `.env` files, not in
+      the repo, not in pipeline variables in plain text.
+- [ ] **No long-lived production credentials on workstations.** Operators use
+      Entra ID SSO with MFA through the portal or `az login`, never a stored
+      service principal secret.
+- [ ] **No Amazon data downloaded to laptops.** If a human needs to see it,
+      they see it in something that runs inside the environment.
+- [ ] **No PII, and no Restricted roles requested.** Confirm the feeder's data
+      needs in writing, then request only unrestricted roles. This keeps us out
+      of the strictest review tier and out of the 30-day PII deletion
+      obligations entirely.
 
 ## Step 1 — Firewalls
 
-- [ ] Production network is **default-deny inbound**. Enumerate every open port
-      and justify it; close the rest.
-- [ ] Database / datastore has **no public endpoint and no public IP**. It
-      accepts connections only from the application tier.
-- [ ] **No open SSH/RDP to the internet.** Prefer an agent-based session
-      broker (AWS Systems Manager Session Manager, Tailscale/WireGuard,
-      IAP). If SSH must exist, restrict the source to a fixed office/VPN CIDR
-      and require keys, never passwords.
-- [ ] **Egress is restricted** to the destinations the feeder actually needs
-      (SP-API endpoints, Wix API, package registry, telemetry). Unrestricted
-      egress is a common finding.
-- [ ] Rules live in **version-controlled infrastructure-as-code** (Terraform or
-      the provider's equivalent) so the ruleset is reviewable and diffable.
-      This doubles as the evidence Amazon may ask for.
-- [ ] A **quarterly firewall rule review** is scheduled with a named owner, and
-      the review is recorded somewhere durable.
-- [ ] Office perimeter firewall is default-deny inbound with firmware kept
-      current.
+- [ ] **NSGs on every subnet, default-deny inbound.** The feeder is
+      outbound-only, so every inbound rule should be a deny. Verify there is no
+      inherited `AllowAnyCustomAnyInbound` left over from a template.
+- [ ] **No public IP on the application compute.**
+- [ ] **PostgreSQL Flexible Server deployed with private access (VNet
+      integration)**, into a subnet delegated to
+      `Microsoft.DBforPostgreSQL/flexibleServers`, with a private DNS zone. Not
+      public access with firewall rules — private access removes the public
+      endpoint altogether, which is a materially stronger sentence in the
+      answer.
+- [ ] **`require_secure_transport` is on** and `ssl_min_protocol_version` is
+      TLSv1.2 on the Flexible Server.
+- [ ] **Key Vault behind a private endpoint**, public network access disabled.
+- [ ] **Egress restricted by FQDN allow-list** through Azure Firewall — SP-API
+      endpoints, Login with Amazon, the Wix API, the package registry, nothing
+      else. A user-defined route forces all subnet egress through the firewall.
+      Unrestricted egress is a common finding.
+- [ ] **No open SSH/RDP.** If a VM is involved, reach it through Azure Bastion
+      or Entra ID authentication, never a public management port. Enable
+      just-in-time VM access in Defender for Cloud if applicable.
+- [ ] **Everything in Bicep or Terraform**, in version control, changed only by
+      peer-reviewed PR. This doubles as the evidence Amazon may ask for.
+- [ ] **Quarterly rule review** scheduled, owned by a named person, recorded
+      durably.
+- [ ] Office perimeter firewall default-deny inbound, firmware current.
 
-## Step 2 — IDS/IPS
+## Step 2 — IDS / IPS  ·  *likeliest cause of the decline*
 
-This is the control most often missing in small shops, and the one most likely
-to have failed us. Pick a real one:
+Pick one path and build it. Cost comparison and trade-offs are in
+[`network-security-controls-response.md`](network-security-controls-response.md#5-the-one-judgement-call-azure-firewall-premium).
 
-- [ ] **AWS:** enable **GuardDuty** (all data sources, including S3, DNS and
-      Malware Protection) *and* put **AWS Network Firewall** with the AWS
-      managed Suricata rule groups in **blocking**, not alerting, mode in front
-      of the VPC. GuardDuty alone is detection; the DPP language says
-      "detection and prevention", so the blocking layer matters.
-- [ ] **GCP:** Cloud IDS on the VPC, plus Cloud Armor in front of anything
-      public.
-- [ ] **Azure:** Azure Firewall Premium with IDPS enabled in **Deny** mode.
-- [ ] **VPS / on-prem:** Suricata or Wazuh with an actively updated signature
-      feed, or CrowdSec; inline/blocking where the topology allows. Plus the
-      perimeter appliance's IPS profile in blocking mode.
-- [ ] **Alerts go somewhere a human sees them** — a Slack/Teams channel or
-      PagerDuty, not an unread inbox. Write down who triages and within what
-      window. An IDS whose alerts nobody reads will not survive a follow-up
-      question.
-- [ ] Signature feeds update automatically; confirm the cadence and record it.
-- [ ] Alert and flow-log retention is set to a defined period.
+- [ ] **Path A — Azure Firewall Premium**, IDPS enabled in **"Alert and deny"**
+      mode (not "Alert only"). Cleanest answer; ~$1.3–1.5k/month.
+- [ ] **Path B — Azure Firewall Standard**, threat-intelligence-based filtering
+      set to "Alert and deny", plus Defender for Cloud. Cheaper, but
+      reputation-based rather than full signature IDPS — describe it precisely,
+      do not call it IDPS.
+- [ ] **Path C — host-based IDS**: Suricata, Wazuh or CrowdSec on the
+      application host with an actively updated signature feed, running inline,
+      plus NAT Gateway for egress. Best value, fully defensible, but only if we
+      genuinely operate it.
+- [ ] **Microsoft Defender for Cloud enabled** on the subscription regardless of
+      path: **Defender for Servers Plan 2** (~$15/server/month, and it bundles
+      Defender for Endpoint on the host, which also satisfies Step 3 for the
+      server) and **Defender for open-source relational databases** for the
+      PostgreSQL Flexible Server.
+- [ ] **Alerts land somewhere a human sees them** — a Teams channel or pager,
+      not an unread inbox. Write down who triages and within what window. An
+      IDS whose alerts nobody reads will not survive a follow-up question.
+- [ ] **Diagnostic settings on**, shipping firewall logs, NSG flow logs and
+      Defender alerts to a Log Analytics workspace with a defined retention
+      period.
 
 ## Step 3 — Anti-virus / anti-malware
 
-- [ ] An agent is installed on **every** in-scope workstation and server.
+Our Microsoft footprint makes this the cheap one. If we hold **Microsoft 365
+Business Premium**, Defender for Business and Intune are already included —
+check before buying anything.
+
+- [ ] **An agent on every in-scope workstation and on the application compute.**
       Partial coverage reads as no coverage.
-- [ ] It is **centrally managed** (Intune, Jamf, the EDR vendor's console) so
-      we can produce a coverage report on demand. A per-machine consumer
-      install with no console gives us nothing to show Amazon.
-- [ ] **Users cannot disable or uninstall it.** Enable tamper protection and
-      remove local administrator rights. The DPP calls this out specifically.
-- [ ] **Definitions update automatically**, daily. Monthly is the DPP floor;
-      daily is the norm and reads better.
-- [ ] A **scheduled full scan** runs weekly. On-access scanning alone does not
-      satisfy the requirement — the guidance names full system scans
-      explicitly.
-- [ ] Servers are covered too: either an agent, or an immutable-infrastructure
-      argument (hosts rebuilt from a hardened image every deploy, no
-      interactive login, no persistent local storage) plus platform malware
-      scanning. If we make the immutable argument, say so explicitly rather
-      than leaving servers unmentioned.
-- [ ] A compliance/coverage report can be exported. Export one now and keep it.
+- [ ] **Centrally managed through Intune**, so a coverage report can be exported
+      on demand. Per-machine consumer installs give us nothing to show.
+- [ ] **Tamper protection enabled and local administrator rights removed**, so
+      users cannot disable, uninstall, or add exclusions. The policy names this
+      specifically.
+- [ ] **Definitions update automatically, daily.** Monthly is the floor; daily
+      is the norm and reads better.
+- [ ] **A scheduled full scan runs weekly.** Real-time protection alone does not
+      satisfy the requirement.
+- [ ] **The server side is covered** — by Defender for Servers on a VM, or by an
+      explicit immutable-container argument plus Defender for Containers image
+      scanning. Do not leave the compute unmentioned.
+- [ ] **Entra ID Conditional Access blocks non-compliant devices** from company
+      resources.
+- [ ] **Export a coverage report now** and file it.
 
 ## Step 4 — Network segmentation
 
-- [ ] The SP-API workload runs in its **own** VPC / project / subscription,
-      with no peering or transit attachment to the corporate network or to any
-      other client's workload.
-- [ ] **Tiered subnets:** only the load balancer and NAT gateway sit in public
-      subnets; application hosts and datastores sit in private subnets with no
-      route to an internet gateway.
-- [ ] Tier-to-tier traffic is restricted by security group / firewall rule —
-      the database tier accepts traffic only from the application tier.
-- [ ] **Separate non-production environments.** Dev and staging must not hold
-      real Amazon data and must not share a network with production.
-- [ ] Office network: staff devices on a VLAN separate from guest Wi-Fi and
-      from any server segment; inter-VLAN traffic denied by default.
-- [ ] Production access limited to named individuals via SSO groups with MFA
-      enforced; access list reviewed quarterly.
+- [ ] **A dedicated subscription** (or at minimum a dedicated VNet and resource
+      group) for this workload, with **no peering, VPN, or ExpressRoute** to the
+      corporate network or to any other client workload.
+- [ ] **Separate subnets** for application, database (delegated), and private
+      endpoints, each with its own NSG.
+- [ ] **Database subnet accepts traffic only from the application subnet.**
+- [ ] **User-defined route forces all egress through the firewall** — no subnet
+      holds a direct internet path.
+- [ ] **Dev and staging hold no real Amazon data** and share no network with
+      production.
+- [ ] **Office network**: staff devices on a VLAN separate from guest Wi-Fi and
+      any server segment, inter-VLAN denied by default.
+- [ ] **Production access limited to named individuals** via Entra ID groups,
+      MFA enforced by Conditional Access, ideally time-bound through PIM.
+      Reviewed quarterly.
 
-## Step 5 — The things Amazon will look at next
+## Step 5 — What they will look at next
 
-We were declined on one question, but the resubmission is a fresh review of the
-whole profile. Do not let the next decline come from a neighbouring control:
+The resubmission is a fresh review of the **whole** profile. Do not let the next
+decline come from a neighbouring control. No-PII lightens several of these but
+removes none of them.
 
-- [ ] **Encryption in transit** — TLS 1.2+ everywhere, including internal hops.
-- [ ] **Encryption at rest** — AES-256 on every datastore and backup holding
-      Amazon Information; keys in a managed KMS.
-- [ ] **Logging and monitoring** — application and infrastructure logs
-      centralised, retained (90 days hot is a common expectation), with alerts
+- [ ] **Encryption in transit** — TLS 1.2+ everywhere, internal hops included;
+      `require_secure_transport` on Postgres.
+- [ ] **Encryption at rest** — Azure encrypts by default; state it, and use
+      customer-managed keys in Key Vault if we want a stronger answer. Confirm
+      backups are encrypted too.
+- [ ] **Centralised logging** — Log Analytics with defined retention and alerts
       on unauthorised access attempts.
-- [ ] **Access control** — least privilege, MFA on every account with access,
+- [ ] **Access control** — least privilege via Azure RBAC, MFA everywhere,
       quarterly access reviews, documented offboarding.
 - [ ] **Incident response plan** — written, with the DPP's **24-hour** breach
-      notification to Amazon (`security@amazon.com`) built into it. This is a
-      hard deadline in the policy and reviewers ask about it.
-- [ ] **Data retention and deletion** — PII deleted within 30 days of order
-      fulfilment unless a legal-obligation exception applies; a documented,
-      demonstrable deletion mechanism.
-- [ ] **Vulnerability management** — dependency and image scanning, a patching
-      SLA by severity.
-- [ ] **Change management** — peer-reviewed changes; no direct pushes to
+      notification to Amazon built in. A hard deadline in the policy, and
+      reviewers ask about it.
+- [ ] **Data retention and deletion** — lighter for us with no PII, but still
+      state a retention period for the Amazon data we do hold and a mechanism
+      that enforces it.
+- [ ] **Vulnerability management** — dependency and container image scanning,
+      a patching SLA by severity.
+- [ ] **Change management** — peer-reviewed changes, no direct pushes to
       production.
 
 ---
 
-## Evidence pack to assemble and keep
+## Evidence pack
 
-Amazon may not ask, but assembling this is how we find out whether our answer
-is true. Keep it somewhere durable and access-controlled — **not in this
-repo**:
+Amazon may never ask. Assembling it is how we find out whether the answer is
+true. Keep it access-controlled — and **not in this repo**.
 
-1. Firewall / security group ruleset export, with a dated rule-review record.
-2. IDS/IPS console screenshot showing it enabled, in blocking mode, with recent
-   signature updates and a live alert feed.
-3. Anti-malware console coverage report: device count, agent version,
-   definition date, last full scan date, tamper protection on.
-4. Network diagram showing segments, tiers, and the trust boundaries — one page
-   is enough, and it makes the segmentation answer easy to write.
-5. IAM/SSO access list for production with MFA status.
-6. The written incident response plan and data retention policy.
+1. NSG and Azure Firewall rule export, with a dated rule-review record.
+2. Azure Firewall IDPS configuration showing mode **"Alert and deny"** (or the
+   equivalent for whichever path we chose), plus a Defender for Cloud screen
+   showing the plans enabled.
+3. Intune / Defender coverage report: device count, agent version, definition
+   date, last full scan, tamper protection state.
+4. A one-page network diagram showing subscription boundary, subnets, and the
+   forced-tunnel egress path. It makes the segmentation answer write itself.
+5. Entra ID access list for the production subscription with MFA status.
+6. The written incident response plan and retention policy.
+7. Screenshot of the PostgreSQL Flexible Server networking blade showing
+   private access and no public endpoint.
 
-> Keep credentials, tokens, internal hostnames, and IP addresses out of this
-> repository. The evidence pack references them; the repo should not contain
-> them.
+> Keep credentials, tokens, connection strings, subscription IDs, internal
+> hostnames, and IP addresses out of this repository. The evidence pack
+> references them; the repo should not contain them.
